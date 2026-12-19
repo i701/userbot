@@ -6,14 +6,27 @@ import math
 import os
 import re
 import time
-from urllib.parse import urlencode
 
 from yt_dlp import YoutubeDL
+from yt_dlp.extractor.instagram import InstagramIE
 from yt_dlp.networking import Request
+from yt_dlp.utils import ExtractorError
 
 from userbot import LOGS
 
 MAX_ASSET_SIZE = 50 * 1024 * 1024
+
+
+class _InstagramPhotoIE(InstagramIE):
+    """Retain verified photo metadata from yt-dlp's current Instagram extractor."""
+
+    photo_metadata: dict | None = None
+
+    def _extract_product(self, product_info, *args, **kwargs) -> dict:
+        """Inspect the source media before yt-dlp discards still-image formats."""
+        media = product_info[0] if isinstance(product_info, list) else product_info
+        self.photo_metadata = photo_post_details(media)
+        return super()._extract_product(product_info, *args, **kwargs)
 
 
 async def run_process(*args: str, timeout: float = 300) -> tuple[int, bytes, bytes]:
@@ -104,7 +117,7 @@ def photo_details(media: dict) -> dict | None:
 
 
 def photo_post_details(media):
-    """Accept a single photo or an entirely photographic carousel in order."""
+    """Accept a single photo or a photo or mixed carousel in order."""
     children = media.get('carousel_media')
     if children is None and media.get('edge_sidecar_to_children'):
         children = [edge.get('node') or {} for edge in
@@ -113,14 +126,27 @@ def photo_post_details(media):
         return photo_details(media)
     if not children or len(children) > 20:
         return None
-    photos = [photo_details(child) for child in children]
-    if any(photo is None for photo in photos):
-        return None
+    items = []
+    for child in children:
+        photo = photo_details(child)
+        if photo:
+            items.append(photo)
+            continue
+        versions = sorted(
+            child.get("video_versions") or [],
+            key=lambda v: _number(v.get("width")) * _number(v.get("height")),
+            reverse=True,
+        )
+        video_url = next((v["url"] for v in versions if v.get("url")), None)
+        video_url = video_url or child.get("video_url")
+        if not video_url:
+            return None
+        items.append({"video_url": video_url})
     caption = media.get('caption') or {}
     title = caption.get('text') if isinstance(caption, dict) else caption
     edges = (media.get('edge_media_to_caption') or {}).get('edges') or []
     title = title or ((edges[0].get('node') or {}).get('text') if edges else None)
-    return {'photos': photos, 'title': title or 'Instagram photos'}
+    return {'items': items, 'title': title or 'Instagram album'}
 
 
 def _download_asset(client: YoutubeDL, url: str, path: str) -> None:
@@ -140,13 +166,16 @@ def _download_asset(client: YoutubeDL, url: str, path: str) -> None:
 
 
 def _fetch_photo(
-    url: str, temp_dir: str, proxy: str | None, user_agent: str
+    url: str,
+    temp_dir: str,
+    proxy: str | None,
+    user_agent: str,
+    include_audio: bool = False,
 ) -> dict | None:
     """Fetch verified single-photo metadata and its image and optional audio."""
     match = re.search(r"instagram\.com/(?:p|reels?|tv)/([\w-]+)", url)
     if not match:
         return None
-    shortcode = match.group(1)
     headers = {
         "User-Agent": user_agent,
         "Referer": url,
@@ -155,53 +184,34 @@ def _fetch_photo(
     with YoutubeDL(
         {
             "quiet": True,
+            "no_warnings": True,
+            "ignore_no_formats_error": True,
             "proxy": proxy or "",
             "socket_timeout": 20,
             "http_headers": headers,
         }
     ) as client:
-        # The web-info query retains photo music metadata. Keep the legacy query
-        # as a fallback for posts served through the older response shape.
-        details = None
-        for doc_id in ("27128499623469141", "8845758582119845"):
-            query = urlencode(
-                {
-                    "doc_id": doc_id,
-                    "variables": json.dumps(
-                        {
-                            "shortcode": shortcode,
-                            "__relay_internal__pv__PolarisAIGMMediaWebLabelEnabledrelayprovider": False,
-                        }
-                    ),
-                }
-            )
-            try:
-                with client.urlopen(
-                    Request("https://www.instagram.com/graphql/query/?" + query)
-                ) as response:
-                    data = json.loads(response.read(8 * 1024 * 1024))["data"]
-                items = (data.get("xdt_api__v1__media__shortcode__web_info") or {}).get(
-                    "items"
-                ) or []
-                media = items[0] if items else data.get("xdt_shortcode_media") or {}
-                details = photo_post_details(media)
-                if details:
-                    break
-            except Exception:
-                LOGS.debug("Instagram photo metadata query failed", exc_info=True)
+        extractor = _InstagramPhotoIE(client)
+        try:
+            extractor.extract(url)
+        except ExtractorError:
+            LOGS.debug("Instagram photo metadata extraction failed", exc_info=True)
+        details = extractor.photo_metadata
         if not details:
             return None
-        if details.get('photos'):
-            details['image_paths'] = []
-            for index, photo in enumerate(details['photos']):
-                path = os.path.join(temp_dir, f'instagram-photo-{index + 1}.jpg')
-                _download_asset(client, photo['image_url'], path)
-                details['image_paths'].append(path)
+        if details.get('items'):
+            details['file_paths'] = []
+            for index, item in enumerate(details['items'], start=1):
+                video_url = item.get('video_url')
+                extension = 'mp4' if video_url else 'jpg'
+                path = os.path.join(temp_dir, f'instagram-{index}.{extension}')
+                _download_asset(client, video_url or item['image_url'], path)
+                details['file_paths'].append(path)
             return details
         image_path = os.path.join(temp_dir, "instagram-photo.jpg")
         _download_asset(client, details["image_url"], image_path)
         details["image_path"] = image_path
-        if details["audio_url"]:
+        if include_audio and details["audio_url"]:
             try:
                 audio_path = os.path.join(temp_dir, "instagram-audio.m4a")
                 _download_asset(client, details["audio_url"], audio_path)
@@ -283,12 +293,16 @@ async def render_photo(
 
 
 async def download_instagram_photo(
-    url: str, temp_dir: str, proxy: str | None, user_agent: str
+    url: str,
+    temp_dir: str,
+    proxy: str | None,
+    user_agent: str,
+    include_audio: bool = False,
 ) -> dict | None:
-    """Download a photo, rendering music when available with an image fallback."""
+    """Download original photos, optionally rendering music when requested."""
     # Shield the worker so cancellation cannot race with temp-directory cleanup.
     worker = asyncio.create_task(
-        asyncio.to_thread(_fetch_photo, url, temp_dir, proxy, user_agent)
+        asyncio.to_thread(_fetch_photo, url, temp_dir, proxy, user_agent, include_audio)
     )
     try:
         details = await asyncio.shield(worker)
@@ -297,10 +311,10 @@ async def download_instagram_photo(
         raise
     if not details:
         return None
-    if details.get('image_paths'):
+    if details.get('file_paths'):
         return {
-            'success': True, 'file_path': details['image_paths'][0],
-            'file_paths': details['image_paths'], 'media_type': 'photos',
+            'success': True, 'file_path': details['file_paths'][0],
+            'file_paths': details['file_paths'], 'media_type': 'album',
             'title': details['title'], 'platform': 'Instagram',
             'download_url': url, 'temp_dir': temp_dir,
         }
@@ -313,7 +327,7 @@ async def download_instagram_photo(
         "download_url": url,
         "temp_dir": temp_dir,
     }
-    if details.get("audio_path"):
+    if include_audio and details.get("audio_path"):
         output = os.path.join(temp_dir, "instagram-photo-video.mp4")
         try:
             await render_photo(
